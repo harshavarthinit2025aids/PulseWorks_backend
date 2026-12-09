@@ -1,0 +1,12 @@
+import { Router } from "express";
+import { protect } from "../middleware/auth.js";
+import { notifications, activities, chatHistory, chatUsers, chatWithGemini, analytics } from "../controllers/extraController.js";
+const router = Router();
+router.use(protect);
+router.get("/analytics", analytics);
+router.get("/notifications", notifications);
+router.get("/activities", activities);
+router.get("/chat/users", chatUsers);
+router.post("/chat/assistant", chatWithGemini);
+router.get("/chat/:userId", chatHistory);
+export default router;
