@@ -70,6 +70,7 @@ export async function deleteTask(req, res, next) {
 export async function assignTask(req, res, next) {
   try {
     const { userId } = req.body;
+    if (!userId) return res.status(400).json({ message: "Select an active member to assign" });
     const member = await User.findById(userId);
     if (!member || !member.isActive) return res.status(404).json({ message: "Active member not found" });
     const task = await Task.findByIdAndUpdate(req.params.id, { assignedTo: member._id }, { new: true })

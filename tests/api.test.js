@@ -93,4 +93,53 @@ describe("PulseWorks API", () => {
     const response = await request(app).get("/api/analytics");
     expect(response.status).toBe(401);
   });
+
+  test("Health API reports service status", async () => {
+    const response = await request(app).get("/api/health");
+    expect(response.status).toBe(200);
+    expect(response.body.status).toBe("ok");
+  });
+
+  test("CORS allows deployed Vercel frontend origin", async () => {
+    const response = await request(app)
+      .get("/")
+      .set("Origin", "https://pulse-works-frontend.vercel.app");
+    expect(response.status).toBe(200);
+    expect(response.headers["access-control-allow-origin"]).toBe("https://pulse-works-frontend.vercel.app");
+    expect(response.headers["access-control-allow-credentials"]).toBe("true");
+  });
+
+  test("Bearer token authentication works as fallback for protected routes", async () => {
+    const login = await request(app).post("/api/auth/login").send({ email: mockUser.email, password: "Password123" });
+    expect(login.body.token).toBeTruthy();
+    const response = await request(app)
+      .get("/api/auth/me")
+      .set("Authorization", `Bearer ${login.body.token}`);
+    expect(response.status).toBe(200);
+    expect(response.body.user.email).toBe(mockUser.email);
+  });
+
+  test("Logout succeeds and clears auth cookie", async () => {
+    const response = await request(app).post("/api/auth/logout");
+    expect(response.status).toBe(200);
+    expect(response.headers["set-cookie"][0]).toContain("token=;");
+  });
+
+  test("Gemini chat validates prompt and reports missing API key cleanly", async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    const login = await request(app).post("/api/auth/login").send({ email: mockUser.email, password: "Password123" });
+    const badPrompt = await request(app)
+      .post("/api/chat/assistant")
+      .set("Cookie", login.headers["set-cookie"])
+      .send({ message: "   " });
+    expect(badPrompt.status).toBe(400);
+
+    const noKey = await request(app)
+      .post("/api/chat/assistant")
+      .set("Cookie", login.headers["set-cookie"])
+      .send({ message: "Hello Gemini" });
+    expect(noKey.status).toBe(503);
+    if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+  });
 });

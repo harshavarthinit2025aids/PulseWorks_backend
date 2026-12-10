@@ -2,10 +2,78 @@ import Notification from "../models/Notification.js";
 import Activity from "../models/Activity.js";
 import Message from "../models/Message.js";
 import Task from "../models/Task.js";
+import User from "../models/User.js";
 import cloudinary from "../config/cloudinary.js";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const GEMINI_MODEL = "gemini-3.5-flash-lite";
+function getGeminiCandidateModels() {
+  return Array.from(
+    new Set(
+      [
+        process.env.GEMINI_MODEL,
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-2.0-flash"
+      ].filter(Boolean)
+    )
+  );
+}
+
+function getGeminiApiKey() {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key.startsWith("replace-with-")) return null;
+  return key;
+}
+
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+async function runGemini({ systemInstruction, history, prompt }) {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    throw createHttpError(503, "Add a valid GEMINI_API_KEY to backend environment variables to enable Gemini AI.");
+  }
+
+  const client = new GoogleGenerativeAI(apiKey);
+  const models = getGeminiCandidateModels();
+  let lastError = null;
+
+  for (const modelName of models) {
+    try {
+      const model = client.getGenerativeModel({
+        model: modelName,
+        ...(systemInstruction ? { systemInstruction } : {})
+      });
+      if (history) {
+        const chat = model.startChat({ history });
+        const result = await chat.sendMessage(prompt);
+        return result.response.text();
+      }
+      const result = await model.generateContent(prompt);
+      return result.response.text();
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.message || "");
+      const status = error?.status || error?.statusCode;
+      if (status === 404 || /not found|is not supported/i.test(msg)) {
+        continue;
+      }
+      if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
+        throw createHttpError(503, "Gemini API key is invalid or unauthorized. Update GEMINI_API_KEY on the backend.");
+      }
+      if (status === 429 || /quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)) {
+        throw createHttpError(429, "Gemini API quota exceeded. Please try again in a moment.");
+      }
+      throw error;
+    }
+  }
+
+  throw createHttpError(502, lastError?.message || "No supported Gemini model was available for your API key.");
+}
 
 export async function notifications(req, res, next) {
   try { res.json({ notifications: await Notification.find({ recipient: req.user._id }).sort({ createdAt: -1 }).limit(30) }); }
@@ -19,17 +87,20 @@ export async function uploadAttachment(req, res, next) {
   try {
     if (!req.file) return res.status(400).json({ message: "Choose a file first" });
     if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET)
-      return res.status(503).json({ message: "Configure Cloudinary credentials in backend/.env first" });
+      return res.status(503).json({ message: "Configure Cloudinary credentials in backend environment variables first" });
+    cloudinary.config({
+      cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+      api_key: process.env.CLOUDINARY_API_KEY,
+      api_secret: process.env.CLOUDINARY_API_SECRET
+    });
     const task = await Task.findById(req.params.id);
     if (!task) return res.status(404).json({ message: "Task not found" });
     const owns = task.createdBy.toString() === req.user._id.toString() || task.assignedTo?.toString() === req.user._id.toString();
     if (req.user.role !== "admin" && !owns) return res.status(403).json({ message: "Not allowed to attach a file" });
-    const result = await cloudinary.uploader.upload_stream
-      ? await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream({ resource_type: "auto", folder: "pulseworks" }, (err, value) => err ? reject(err) : resolve(value));
-          stream.end(req.file.buffer);
-        })
-      : null;
+    const result = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream({ resource_type: "auto", folder: "pulseworks" }, (err, value) => err ? reject(err) : resolve(value));
+      stream.end(req.file.buffer);
+    });
     task.attachment = { url: result.secure_url, publicId: result.public_id, fileName: req.file.originalname };
     await task.save();
     res.json({ attachment: task.attachment });
@@ -37,39 +108,38 @@ export async function uploadAttachment(req, res, next) {
 }
 export async function summarizeTask(req, res, next) {
   try {
-    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ message: "Add GEMINI_API_KEY to backend/.env to enable AI summaries" });
     const task = await Task.findById(req.params.id);
     if (!task) return res.status(404).json({ message: "Task not found" });
     const owns = task.createdBy.toString() === req.user._id.toString() || task.assignedTo?.toString() === req.user._id.toString();
     if (req.user.role !== "admin" && !owns) return res.status(403).json({ message: "Not allowed to summarize this task" });
-    const model = new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({ model: GEMINI_MODEL });
-    const result = await model.generateContent(`Write a clear summary in 3 short bullet points. Task title: ${task.title}. Description: ${task.description}`);
-    res.json({ summary: result.response.text() });
+    const summary = await runGemini({
+      prompt: `Write a clear summary in 3 short bullet points. Task title: ${task.title}. Description: ${task.description || "No description"}`
+    });
+    res.json({ summary });
   } catch (error) { next(error); }
 }
 export async function chatWithGemini(req, res, next) {
   try {
-    if (!process.env.GEMINI_API_KEY)
-      return res.status(503).json({ message: "Add GEMINI_API_KEY to backend/.env to enable AI chat" });
-
     const { message, history = [] } = req.body || {};
     if (typeof message !== "string" || !message.trim() || message.trim().length > 4000)
       return res.status(400).json({ message: "Message must be between 1 and 4000 characters" });
     if (!Array.isArray(history) || history.length > 20 || history.some(item =>
       !item || !["user", "model"].includes(item.role) ||
-      typeof item.text !== "string" || !item.text.trim() || item.text.length > 4000
+      typeof item.text !== "string" || !item.text.trim() || item.text.length > 20000
     ))
       return res.status(400).json({ message: "Chat history is invalid or too long" });
 
-    const model = new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({
-      model: GEMINI_MODEL,
-      systemInstruction: "You are PulseWorks AI, a helpful assistant. Answer clearly and do not claim access to private workspace data."
+    const formattedHistory = history.map(({ role, text }) => ({ role, parts: [{ text: text.trim() }] }));
+    while (formattedHistory.length && formattedHistory[0].role !== "user") {
+      formattedHistory.shift();
+    }
+
+    const reply = await runGemini({
+      systemInstruction: "You are PulseWorks AI, a helpful assistant. Answer clearly and do not claim access to private workspace data.",
+      history: formattedHistory,
+      prompt: message.trim()
     });
-    const chat = model.startChat({
-      history: history.map(({ role, text }) => ({ role, parts: [{ text }] }))
-    });
-    const result = await chat.sendMessage(message.trim());
-    res.json({ reply: result.response.text() });
+    res.json({ reply });
   } catch (error) { next(error); }
 }
 export async function chatHistory(req, res, next) {
@@ -85,9 +155,28 @@ export async function chatHistory(req, res, next) {
   } catch (error) { next(error); }
 }
 
+export async function sendDirectMessage(req, res, next) {
+  try {
+    const receiverId = req.params.userId;
+    const text = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    if (!text || text.length > 2000) {
+      return res.status(400).json({ message: "Message must be between 1 and 2000 characters" });
+    }
+    const receiver = await User.findById(receiverId).select("_id isActive");
+    if (!receiver || !receiver.isActive) {
+      return res.status(404).json({ message: "Recipient not found" });
+    }
+    const saved = await Message.create({ sender: req.user._id, receiver: receiverId, message: text });
+    const populated = await saved.populate("sender", "name");
+    const io = req.app.get("io");
+    io?.to(receiverId.toString()).emit("chat:message", populated);
+    io?.to(req.user._id.toString()).emit("chat:message", populated);
+    res.status(201).json({ message: populated });
+  } catch (error) { next(error); }
+}
+
 export async function chatUsers(req, res, next) {
   try {
-    const User = (await import("../models/User.js")).default;
     const users = await User.find({ _id: { $ne: req.user._id }, isActive: true }).select("name email role");
     res.json({ users });
   } catch (error) { next(error); }

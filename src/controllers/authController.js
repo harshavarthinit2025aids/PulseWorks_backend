@@ -4,16 +4,29 @@ import User from "../models/User.js";
 import logger from "../utils/logger.js";
 import { recordActivity } from "../utils/activity.js";
 
-const cookieOptions = {
-  httpOnly: true,
-  secure: process.env.NODE_ENV === "production",
-  sameSite: "lax",
-  maxAge: 7 * 24 * 60 * 60 * 1000
-};
+function isSecureRequest(req) {
+  return Boolean(
+    req?.secure ||
+    req?.headers?.["x-forwarded-proto"] === "https" ||
+    process.env.NODE_ENV === "production" ||
+    process.env.RENDER
+  );
+}
 
-function sendToken(user, res) {
+function getCookieOptions(req) {
+  const secure = isSecureRequest(req);
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? "none" : "lax",
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  };
+}
+
+function sendToken(user, req, res) {
   const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "7d" });
-  res.cookie("token", token, cookieOptions);
+  res.cookie("token", token, getCookieOptions(req));
+  return token;
 }
 
 export async function register(req, res, next) {
@@ -30,9 +43,12 @@ export async function register(req, res, next) {
       name: name.trim(), email: normalizedEmail, password: hashedPassword,
       role: count === 0 ? "admin" : "member"
     });
-    sendToken(user, res);
+    const token = sendToken(user, req, res);
     await recordActivity({ user, action: "Registered", details: "Created an account" }, req.app.get("io"));
-    res.status(201).json({ user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+    res.status(201).json({
+      token,
+      user: { id: user._id, name: user.name, email: user.email, role: user.role }
+    });
   } catch (error) { next(error); }
 }
 
@@ -42,19 +58,39 @@ export async function login(req, res, next) {
     const user = await User.findOne({ email: email?.toLowerCase().trim() });
     if (!user || !user.isActive || !(await bcrypt.compare(password || "", user.password)))
       return res.status(401).json({ message: "Invalid email or password" });
-    sendToken(user, res);
+    const token = sendToken(user, req, res);
     logger.info("User login", { userId: user._id.toString() });
     await recordActivity({ user, action: "Logged in" }, req.app.get("io"));
-    res.json({ user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+    res.json({
+      token,
+      user: { id: user._id, name: user.name, email: user.email, role: user.role }
+    });
   } catch (error) { next(error); }
 }
 
 export async function logout(req, res, next) {
   try {
+    const secure = isSecureRequest(req);
     res.clearCookie("token", {
-      httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax"
+      httpOnly: true,
+      secure,
+      sameSite: secure ? "none" : "lax"
     });
-    if (req.user) await recordActivity({ user: req.user, action: "Logged out" }, req.app.get("io"));
+    let activeUser = req.user;
+    if (!activeUser) {
+      const authHeader = req.headers.authorization || "";
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+      const rawToken = req.cookies?.token || bearer;
+      if (rawToken) {
+        try {
+          const decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+          activeUser = await User.findById(decoded.id).select("-password");
+        } catch {
+          // Ignore expired or invalid tokens on logout
+        }
+      }
+    }
+    if (activeUser) await recordActivity({ user: activeUser, action: "Logged out" }, req.app.get("io"));
     res.json({ message: "Logged out successfully" });
   } catch (error) { next(error); }
 }

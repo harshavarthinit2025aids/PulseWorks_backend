@@ -5,6 +5,15 @@ export function notFound(req, res) {
 }
 export function errorHandler(err, req, res, next) {
   logger.error(err.message, { stack: err.stack, path: req.originalUrl });
-  const status = err.statusCode || 500;
-  res.status(status).json({ message: err.message || "Server error" });
+  let status = err.statusCode || 500;
+  let message = err.message || "Server error";
+  if (err.name === "ValidationError" || err.name === "CastError") {
+    status = 400;
+  } else if (err.code === "LIMIT_FILE_SIZE") {
+    status = 400;
+    message = "File exceeds the 5 MB upload limit";
+  } else if (err.name === "MulterError") {
+    status = 400;
+  }
+  res.status(status).json({ message });
 }
