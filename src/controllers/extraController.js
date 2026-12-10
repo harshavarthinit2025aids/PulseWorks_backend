@@ -106,7 +106,18 @@ function getOpenAICompatibleProvider() {
       name: "Groq",
       url: "https://api.groq.com/openai/v1/chat/completions",
       apiKey: groqKey,
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile"
+      models: Array.from(
+        new Set(
+          [
+            process.env.GROQ_MODEL,
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant"
+          ].filter(Boolean)
+        )
+      )
     };
   }
   const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
@@ -115,7 +126,9 @@ function getOpenAICompatibleProvider() {
       name: "OpenRouter",
       url: "https://openrouter.ai/api/v1/chat/completions",
       apiKey: openRouterKey,
-      model: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free"
+      models: Array.from(
+        new Set([process.env.OPENROUTER_MODEL, "meta-llama/llama-3.3-70b-instruct:free"].filter(Boolean))
+      )
     };
   }
   return null;
@@ -133,30 +146,43 @@ async function callOpenAICompatible({ provider, systemInstruction, history, prom
   }
   messages.push({ role: "user", content: prompt });
 
-  const response = await fetch(provider.url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${provider.apiKey}`
-    },
-    body: JSON.stringify({ model: provider.model, messages })
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw createHttpError(response.status === 429 ? 429 : 503, payload?.error?.message || `${provider.name} request failed (${response.status})`);
+  let lastError = null;
+  for (const model of provider.models) {
+    const response = await fetch(provider.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${provider.apiKey}`
+      },
+      body: JSON.stringify({ model, messages })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const errMsg = payload?.error?.message || `${provider.name} request failed (${response.status})`;
+      lastError = createHttpError(response.status === 429 ? 429 : 503, errMsg);
+      if (response.status === 404 || payload?.error?.code === "model_not_found") {
+        continue;
+      }
+      throw lastError;
+    }
+    const text = payload?.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      throw createHttpError(502, `${provider.name} returned an empty response.`);
+    }
+    return text;
   }
-  const text = payload?.choices?.[0]?.message?.content?.trim();
-  if (!text) {
-    throw createHttpError(502, `${provider.name} returned an empty response.`);
-  }
-  return text;
+
+  throw lastError || createHttpError(502, `No supported ${provider.name} model was available.`);
 }
+
+let geminiCooldownKey = "";
+let geminiCooldownUntil = 0;
 
 async function runGemini({ systemInstruction, history, prompt }) {
   const apiKey = getGeminiApiKey();
   const fallbackProvider = getOpenAICompatibleProvider();
 
-  if (!apiKey) {
+  if (!apiKey || (fallbackProvider && geminiCooldownKey === apiKey && Date.now() < geminiCooldownUntil)) {
     if (fallbackProvider) {
       return callOpenAICompatible({ provider: fallbackProvider, systemInstruction, history, prompt });
     }
@@ -185,6 +211,10 @@ async function runGemini({ systemInstruction, history, prompt }) {
           break;
         }
         if (fallbackProvider) {
+          if (status === 401 || status === 403) {
+            geminiCooldownKey = apiKey;
+            geminiCooldownUntil = Date.now() + 5 * 60 * 1000;
+          }
           return callOpenAICompatible({ provider: fallbackProvider, systemInstruction, history, prompt });
         }
         throw mapGeminiError(error);
