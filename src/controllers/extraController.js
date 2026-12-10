@@ -99,9 +99,67 @@ function mapGeminiError(error) {
   return error;
 }
 
+function getOpenAICompatibleProvider() {
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  if (groqKey && !groqKey.startsWith("replace-with-")) {
+    return {
+      name: "Groq",
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      apiKey: groqKey,
+      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile"
+    };
+  }
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (openRouterKey && !openRouterKey.startsWith("replace-with-")) {
+    return {
+      name: "OpenRouter",
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: openRouterKey,
+      model: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free"
+    };
+  }
+  return null;
+}
+
+async function callOpenAICompatible({ provider, systemInstruction, history, prompt }) {
+  const messages = [];
+  if (systemInstruction) {
+    messages.push({ role: "system", content: systemInstruction });
+  }
+  for (const item of history || []) {
+    const text = item?.parts?.map(part => part.text || "").join("") || "";
+    if (!text) continue;
+    messages.push({ role: item.role === "model" ? "assistant" : "user", content: text });
+  }
+  messages.push({ role: "user", content: prompt });
+
+  const response = await fetch(provider.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${provider.apiKey}`
+    },
+    body: JSON.stringify({ model: provider.model, messages })
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw createHttpError(response.status === 429 ? 429 : 503, payload?.error?.message || `${provider.name} request failed (${response.status})`);
+  }
+  const text = payload?.choices?.[0]?.message?.content?.trim();
+  if (!text) {
+    throw createHttpError(502, `${provider.name} returned an empty response.`);
+  }
+  return text;
+}
+
 async function runGemini({ systemInstruction, history, prompt }) {
   const apiKey = getGeminiApiKey();
+  const fallbackProvider = getOpenAICompatibleProvider();
+
   if (!apiKey) {
+    if (fallbackProvider) {
+      return callOpenAICompatible({ provider: fallbackProvider, systemInstruction, history, prompt });
+    }
     throw createHttpError(503, "Add a valid GEMINI_API_KEY to backend environment variables to enable Gemini AI.");
   }
 
@@ -126,11 +184,17 @@ async function runGemini({ systemInstruction, history, prompt }) {
         if (apiKey.startsWith("AQ.") && runner === callVertexExpress && (status === 401 || status === 403)) {
           break;
         }
+        if (fallbackProvider) {
+          return callOpenAICompatible({ provider: fallbackProvider, systemInstruction, history, prompt });
+        }
         throw mapGeminiError(error);
       }
     }
   }
 
+  if (fallbackProvider) {
+    return callOpenAICompatible({ provider: fallbackProvider, systemInstruction, history, prompt });
+  }
   if (lastError) {
     throw mapGeminiError(lastError);
   }

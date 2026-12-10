@@ -21,10 +21,16 @@ app.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 200, standardHeaders: true,
 app.get("/", (req, res) => res.send("PulseWorks AI API is running"));
 app.get("/api/health", (req, res) => {
   const geminiKey = process.env.GEMINI_API_KEY || "";
+  const groqKey = process.env.GROQ_API_KEY || "";
+  const openRouterKey = process.env.OPENROUTER_API_KEY || "";
   res.json({
     status: "ok",
     db: mongoose.connection.readyState === 1 ? "connected" : "disconnected",
     geminiConfigured: Boolean(geminiKey && !geminiKey.startsWith("replace-with-")),
+    fallbackAiConfigured: Boolean(
+      (groqKey && !groqKey.startsWith("replace-with-")) ||
+      (openRouterKey && !openRouterKey.startsWith("replace-with-"))
+    ),
     cloudinaryConfigured: Boolean(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET)
   });
 });
