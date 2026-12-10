@@ -84,13 +84,13 @@ function mapGeminiError(error) {
   if (/free tier is not available/i.test(msg)) {
     return createHttpError(
       503,
-      "Your Gemini API key's Google project does not have free-tier access enabled. Create a free AI Studio key (AIza...) at https://aistudio.google.com/apikey or enable billing/Vertex AI."
+      "Google returned 403: free-tier Gemini API access is disabled on this Google account/project. Turn on 2-Step Verification and try a personal Gmail account in Google AI Studio (https://aistudio.google.com/apikey), or attach billing in AI Studio."
     );
   }
   if (/aiplatform\.googleapis\.com/i.test(msg) && /has not been used|disabled/i.test(msg)) {
     return createHttpError(
       503,
-      "Vertex AI API is disabled for this AQ.* key's project. Enable aiplatform.googleapis.com in Google Cloud Console or use a Google AI Studio key (AIza...) from https://aistudio.google.com/apikey."
+      "Vertex AI API is disabled for this project. Enable aiplatform.googleapis.com in Google Cloud Console or use an eligible Google AI Studio key from https://aistudio.google.com/apikey."
     );
   }
   if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
