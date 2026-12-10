@@ -32,47 +32,109 @@ function createHttpError(statusCode, message) {
   return err;
 }
 
+async function callVertexExpress({ apiKey, modelName, systemInstruction, history, prompt }) {
+  const url = `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const contents = [
+    ...(Array.isArray(history) ? history : []),
+    { role: "user", parts: [{ text: prompt }] }
+  ];
+  const body = {
+    contents,
+    ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {})
+  };
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(payload?.error?.message || `Vertex AI request failed (${response.status})`);
+    err.statusCode = response.status;
+    throw err;
+  }
+  const text = payload?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("").trim();
+  if (!text) {
+    throw createHttpError(502, "Gemini returned an empty response.");
+  }
+  return text;
+}
+
+async function callGenerativeAI({ apiKey, modelName, systemInstruction, history, prompt }) {
+  const client = new GoogleGenerativeAI(apiKey);
+  const model = client.getGenerativeModel({
+    model: modelName,
+    ...(systemInstruction ? { systemInstruction } : {})
+  });
+  if (history) {
+    const chat = model.startChat({ history });
+    const result = await chat.sendMessage(prompt);
+    return result.response.text();
+  }
+  const result = await model.generateContent(prompt);
+  return result.response.text();
+}
+
+function mapGeminiError(error) {
+  const msg = String(error?.message || "");
+  const status = error?.status || error?.statusCode;
+  if (status === 429 || /quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)) {
+    return createHttpError(429, "Gemini API quota exceeded. Please try again in a moment.");
+  }
+  if (/free tier is not available/i.test(msg)) {
+    return createHttpError(
+      503,
+      "Your Gemini API key's Google project does not have free-tier access enabled. Create a free AI Studio key (AIza...) at https://aistudio.google.com/apikey or enable billing/Vertex AI."
+    );
+  }
+  if (/aiplatform\.googleapis\.com/i.test(msg) && /has not been used|disabled/i.test(msg)) {
+    return createHttpError(
+      503,
+      "Vertex AI API is disabled for this AQ.* key's project. Enable aiplatform.googleapis.com in Google Cloud Console or use a Google AI Studio key (AIza...) from https://aistudio.google.com/apikey."
+    );
+  }
+  if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
+    return createHttpError(503, `Gemini API authorization failed: ${msg || "Update GEMINI_API_KEY on the backend."}`);
+  }
+  return error;
+}
+
 async function runGemini({ systemInstruction, history, prompt }) {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
     throw createHttpError(503, "Add a valid GEMINI_API_KEY to backend environment variables to enable Gemini AI.");
   }
 
-  const client = new GoogleGenerativeAI(apiKey);
   const models = getGeminiCandidateModels();
+  const strategies = apiKey.startsWith("AQ.")
+    ? [callVertexExpress, callGenerativeAI]
+    : [callGenerativeAI];
+
   let lastError = null;
 
-  for (const modelName of models) {
-    try {
-      const model = client.getGenerativeModel({
-        model: modelName,
-        ...(systemInstruction ? { systemInstruction } : {})
-      });
-      if (history) {
-        const chat = model.startChat({ history });
-        const result = await chat.sendMessage(prompt);
-        return result.response.text();
+  for (const runner of strategies) {
+    for (const modelName of models) {
+      try {
+        return await runner({ apiKey, modelName, systemInstruction, history, prompt });
+      } catch (error) {
+        lastError = error;
+        const msg = String(error?.message || "");
+        const status = error?.status || error?.statusCode;
+        if (status === 404 || /not found|is not supported/i.test(msg)) {
+          continue;
+        }
+        if (apiKey.startsWith("AQ.") && runner === callVertexExpress && (status === 401 || status === 403)) {
+          break;
+        }
+        throw mapGeminiError(error);
       }
-      const result = await model.generateContent(prompt);
-      return result.response.text();
-    } catch (error) {
-      lastError = error;
-      const msg = String(error?.message || "");
-      const status = error?.status || error?.statusCode;
-      if (status === 404 || /not found|is not supported/i.test(msg)) {
-        continue;
-      }
-      if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
-        throw createHttpError(503, "Gemini API key is invalid or unauthorized. Update GEMINI_API_KEY on the backend.");
-      }
-      if (status === 429 || /quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)) {
-        throw createHttpError(429, "Gemini API quota exceeded. Please try again in a moment.");
-      }
-      throw error;
     }
   }
 
-  throw createHttpError(502, lastError?.message || "No supported Gemini model was available for your API key.");
+  if (lastError) {
+    throw mapGeminiError(lastError);
+  }
+  throw createHttpError(502, "No supported Gemini model was available for your API key.");
 }
 
 export async function notifications(req, res, next) {
